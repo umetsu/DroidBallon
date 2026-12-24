@@ -164,6 +164,36 @@ test('Settings tolerates broken data and blocked storage', () => {
   delete globalThis.localStorage;
 });
 
+test('Settings keeps unsaved scores across refreshes until a successful save', () => {
+  let saved = '{"highScores":[1000]}';
+  globalThis.localStorage = {
+    getItem: () => saved,
+    setItem: () => { throw new DOMException('Storage full', 'QuotaExceededError'); },
+  };
+  try {
+    const settings = new Settings();
+    settings.load();
+    settings.addScore(2300);
+    settings.save();
+    settings.load();
+    assert.deepEqual(settings.highScores, [2300, 1000]);
+
+    settings.addScore(1700);
+    settings.save();
+    saved = '{"highScores":[2500,1000]}';
+    settings.load();
+    assert.deepEqual(settings.highScores, [2500, 2300, 1700, 1000]);
+
+    globalThis.localStorage.setItem = (_key, value) => { saved = value; };
+    settings.save();
+    settings.load();
+    assert.deepEqual(settings.highScores, [2500, 2300, 1700, 1000]);
+    assert.deepEqual(JSON.parse(saved).highScores, settings.highScores);
+  } finally {
+    delete globalThis.localStorage;
+  }
+});
+
 test('Game over preserves a newer score saved by another tab', () => {
   let saved = null;
   globalThis.localStorage = {
