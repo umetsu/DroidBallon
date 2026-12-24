@@ -311,3 +311,48 @@ test('Interrupted cleanup never replays a score or drops a separate tied play', 
   reopened.load();
   assert.deepEqual(reopened.highScores.slice(0, 3), [2300, 2300, 1000]);
 });
+
+test('A temporary entry cannot exhaust space needed by a later high score', async t => {
+  const requests = queuedSaves(t);
+  const write = localStorage.setItem;
+  const quota = 130;
+  localStorage.setItem = (key, value) => {
+    let size = key.length + value.length;
+    for (let i = 0; i < localStorage.length; i++) {
+      const other = localStorage.key(i);
+      if (other !== key) size += other.length + localStorage.getItem(other).length;
+    }
+    if (size > quota) throw new DOMException('Storage full', 'QuotaExceededError');
+    write(key, value);
+  };
+  localStorage.setItem('highScores', '{"highScores":[1000]}');
+  const settings = new Settings();
+  settings.load();
+  for (const score of [2300, 2700]) {
+    settings.addScore(score);
+    const saving = settings.save();
+    requests.shift().run();
+    await saving;
+  }
+  const reopened = new Settings();
+  reopened.load();
+  assert.deepEqual(reopened.highScores, [2700, 2300, 1000]);
+  assert.equal(localStorage.length, 1);
+});
+
+test('A failed compact write restores staged scores for the next load', async t => {
+  const requests = queuedSaves(t);
+  const write = localStorage.setItem;
+  localStorage.setItem = (key, value) => {
+    if (key === 'highScores') throw new DOMException('Storage full', 'QuotaExceededError');
+    write(key, value);
+  };
+  const settings = new Settings();
+  settings.addScore(2300);
+  const saving = settings.save();
+  requests.shift().run();
+  await saving;
+  const reopened = new Settings();
+  reopened.load();
+  assert.deepEqual(reopened.highScores.slice(0, 2), [2300, 1000]);
+});

@@ -52,14 +52,36 @@ export class Settings {
     this.highScores = topTen([...this.highScores, score]);
   }
 
+  private writeRanking(keys: string[]): void {
+    const highScores = this.highScores;
+    try {
+      // Commit the IDs with the ranking so interrupted cleanup cannot replay a score.
+      localStorage.setItem('highScores', JSON.stringify({
+        highScores, mergedKeys: keys.length ? keys : undefined,
+      }));
+    } catch (error) {
+      if (!keys.length || !(error instanceof DOMException && error.name === 'QuotaExceededError')) {
+        throw error;
+      }
+      // Only the legacy ranking may fit. Restore the journal if even that write fails.
+      const backup = keys.map(key => [key, localStorage.getItem(key)] as const);
+      try {
+        for (const key of keys) localStorage.removeItem(key);
+        localStorage.setItem('highScores', JSON.stringify({ highScores }));
+      } catch (retryError) {
+        for (const [key, value] of backup) {
+          if (value !== null) localStorage.setItem(key, value);
+        }
+        throw retryError;
+      }
+    }
+  }
+
   async save(): Promise<void> {
     const persist = () => {
       try {
         const keys = this.refresh();
-        // Commit the IDs with the ranking so interrupted cleanup cannot replay a score.
-        localStorage.setItem('highScores', JSON.stringify({
-          highScores: this.highScores, mergedKeys: keys.length ? keys : undefined,
-        }));
+        this.writeRanking(keys);
         this.pendingScores = [];
         for (const key of keys) localStorage.removeItem(key);
       } catch { /* Keep pending scores for the next save. */ }
