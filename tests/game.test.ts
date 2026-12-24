@@ -125,20 +125,26 @@ test('Ready lasts 62 ticks; game over saves once and waits 15 ticks before retur
   assert.equal(game.settings.saves, 1);
 });
 
-test('Settings reads the legacy format, sorts valid numbers, and keeps the top 10', async () => {
-  let saved;
-  globalThis.localStorage = {
-    getItem: key => {
-      assert.equal(key, 'highScores');
-      return JSON.stringify({ highScores: [100, '500', -1, null, 300, 200] });
-    },
-    setItem: (key, value) => { assert.equal(key, 'highScores'); saved = JSON.parse(value); },
+function storage(scores = []) {
+  const entries = new Map();
+  if (scores.length) entries.set('highScores', JSON.stringify({ highScores: scores }));
+  return {
+    get length() { return entries.size; },
+    key: i => [...entries.keys()][i] ?? null,
+    getItem: key => entries.get(key) ?? null,
+    setItem: (key, value) => entries.set(key, value),
+    removeItem: key => entries.delete(key),
   };
+}
+
+test('Settings reads the legacy format, sorts valid numbers, and keeps the top 10', async () => {
+  globalThis.localStorage = storage([100, '500', -1, null, 300, 200]);
   const settings = new Settings();
   settings.load();
   assert.deepEqual(settings.highScores, [300, 200, 100]);
   for (let i = 1; i <= 12; i++) settings.addScore(i * 1000);
   await settings.save();
+  const saved = JSON.parse(localStorage.getItem('highScores'));
   assert.equal(saved.highScores.length, 10);
   assert.equal(saved.highScores[0], 12000);
   assert.equal(saved.highScores[9], 3000);
@@ -165,11 +171,9 @@ test('Settings tolerates broken data and blocked storage', async () => {
 });
 
 test('Settings keeps unsaved scores across refreshes until a successful save', async () => {
-  let saved = '{"highScores":[1000]}';
-  globalThis.localStorage = {
-    getItem: () => saved,
-    setItem: () => { throw new DOMException('Storage full', 'QuotaExceededError'); },
-  };
+  globalThis.localStorage = storage([1000]);
+  const write = localStorage.setItem;
+  localStorage.setItem = () => { throw new DOMException('Storage full', 'QuotaExceededError'); };
   try {
     const settings = new Settings();
     settings.load();
@@ -180,26 +184,22 @@ test('Settings keeps unsaved scores across refreshes until a successful save', a
 
     settings.addScore(1700);
     await settings.save();
-    saved = '{"highScores":[2500,1000]}';
+    write('highScores', '{"highScores":[2500,1000]}');
     settings.load();
     assert.deepEqual(settings.highScores, [2500, 2300, 1700, 1000]);
 
-    globalThis.localStorage.setItem = (_key, value) => { saved = value; };
+    localStorage.setItem = write;
     await settings.save();
     settings.load();
     assert.deepEqual(settings.highScores, [2500, 2300, 1700, 1000]);
-    assert.deepEqual(JSON.parse(saved).highScores, settings.highScores);
+    assert.deepEqual(JSON.parse(localStorage.getItem('highScores')).highScores, settings.highScores);
   } finally {
     delete globalThis.localStorage;
   }
 });
 
 test('Game over preserves a newer score saved by another tab', async () => {
-  let saved = null;
-  globalThis.localStorage = {
-    getItem: () => saved,
-    setItem: (_key, value) => { saved = value; },
-  };
+  globalThis.localStorage = storage();
   try {
     const finish = (settings, score) => {
       let saving;
@@ -226,37 +226,56 @@ test('Game over preserves a newer score saved by another tab', async () => {
   }
 });
 
-test('Concurrent saves read and write the latest ranking under the same exclusive lock', async () => {
+function queuedSaves(t) {
   const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const requests = [];
-  const accesses = [];
-  let saved = null;
   const locks = {
     request(name, callback) {
       return new Promise(resolve => requests.push({ name, run: () => resolve(callback()) }));
     },
   };
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks } });
-  globalThis.localStorage = {
-    getItem() { accesses.push('read'); return saved; },
-    setItem(_key, value) { accesses.push('write'); saved = value; },
-  };
-  try {
-    const first = new Settings();
-    const second = new Settings();
-    first.addScore(2300);
-    second.addScore(1700);
-    const saving = Promise.all([first.save(), second.save()]);
-    assert.deepEqual(accesses, []);
-    assert.equal(requests.length, 2);
-    assert.equal(requests[0].name, requests[1].name);
-    for (const request of requests) request.run();
-    await saving;
-    assert.deepEqual(accesses, ['read', 'write', 'read', 'write']);
-    assert.deepEqual(JSON.parse(saved).highScores.slice(0, 2), [2300, 1700]);
-  } finally {
+  globalThis.localStorage = storage();
+  t.after(() => {
     if (original) Object.defineProperty(globalThis, 'navigator', original);
     else delete globalThis.navigator;
     delete globalThis.localStorage;
-  }
+  });
+  return requests;
+}
+
+test('Concurrent saves update the ranking under the same exclusive lock', async t => {
+  const requests = queuedSaves(t);
+  const first = new Settings();
+  const second = new Settings();
+  first.addScore(2300);
+  second.addScore(1700);
+  const saving = Promise.all([first.save(), second.save()]);
+  assert.equal(localStorage.getItem('highScores'), null);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].name, requests[1].name);
+  for (const request of requests) request.run();
+  await saving;
+  assert.deepEqual(JSON.parse(localStorage.getItem('highScores')).highScores.slice(0, 2), [2300, 1700]);
+  assert.equal(localStorage.length, 1);
+});
+
+test('Closing a tab before its lock runs leaves a recoverable score', async t => {
+  const requests = queuedSaves(t);
+  const closing = new Settings();
+  closing.addScore(2300);
+  void closing.save();
+  assert.equal(requests.length, 1);
+  requests.shift();
+
+  const reopened = new Settings();
+  reopened.load();
+  assert.equal(reopened.highScores[0], 2300);
+  reopened.addScore(1700);
+  const saving = reopened.save();
+  requests.shift().run();
+  await saving;
+  assert.equal(localStorage.length, 1);
+  reopened.load();
+  assert.deepEqual(reopened.highScores.slice(0, 3), [2300, 1700, 1000]);
 });

@@ -1,22 +1,42 @@
+const pendingPrefix = 'DroidBallon:pending:';
+const defaults = [1000, 900, 800, 700, 600, 500, 400, 300, 200, 100];
+
 function topTen(scores: number[]): number[] {
   return scores.sort((a, b) => b - a).slice(0, 10);
+}
+
+function readScores(key: string): number[] {
+  const value = localStorage.getItem(key);
+  if (!value) return [];
+  try {
+    const scores: unknown = JSON.parse(value)?.highScores;
+    return Array.isArray(scores) ? scores.filter((n): n is number =>
+      typeof n === 'number' && Number.isFinite(n) && n >= 0) : [];
+  } catch { return []; }
 }
 
 /** Preserves the original localStorage key and JSON format. */
 export class Settings {
   private pendingScores: number[] = [];
-  highScores = [1000, 900, 800, 700, 600, 500, 400, 300, 200, 100];
+  highScores = [...defaults];
+
+  private refresh(): string[] {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(pendingPrefix)) keys.push(key);
+    }
+    const saved = readScores('highScores');
+    this.highScores = topTen([
+      ...(saved.length ? saved : defaults), ...keys.flatMap(readScores), ...this.pendingScores,
+    ]);
+    return keys;
+  }
 
   load(): void {
     try {
-      const saved: unknown = JSON.parse(localStorage.getItem('highScores') ?? 'null');
-      if (typeof saved === 'object' && saved !== null && 'highScores' in saved &&
-        Array.isArray(saved.highScores)) {
-        const valid = saved.highScores.filter((n): n is number =>
-          typeof n === 'number' && Number.isFinite(n) && n >= 0);
-        if (valid.length) this.highScores = topTen([...valid, ...this.pendingScores]);
-      }
-    } catch { /* Storage can be blocked or contain invalid legacy data. */ }
+      this.refresh();
+    } catch { /* Keep the current ranking when storage is blocked. */ }
   }
 
   addScore(score: number): void {
@@ -26,16 +46,25 @@ export class Settings {
 
   async save(): Promise<void> {
     const persist = () => {
-      this.load();
       try {
+        const keys = this.refresh();
         localStorage.setItem('highScores', JSON.stringify({ highScores: this.highScores }));
         this.pendingScores = [];
+        for (const key of keys) localStorage.removeItem(key);
       } catch { /* Keep pending scores for the next save. */ }
     };
     try {
       const locks = globalThis.navigator?.locks;
-      if (locks) await locks.request('DroidBallon:highScores', persist);
-      else persist();
+      if (!locks) return persist();
+      // A tab can close before its lock callback runs. Give each save its own durable key.
+      if (this.pendingScores.length) {
+        try {
+          localStorage.setItem(pendingPrefix + crypto.randomUUID(),
+            JSON.stringify({ highScores: this.pendingScores }));
+          this.pendingScores = [];
+        } catch { /* Updating the existing ranking may still fit the quota. */ }
+      }
+      await locks.request('DroidBallon:highScores', persist);
     } catch { /* Lock access may be blocked. Keep scores in memory. */ }
   }
 }
