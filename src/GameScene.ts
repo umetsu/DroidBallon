@@ -34,7 +34,7 @@ export class GameScene implements Scene {
     this.ticks = 0;
     this.game.input.clear();
     this.game.settings.addScore(this.world.score);
-    this.game.settings.save();
+    void this.game.settings.save();
   }
 
   render(renderer: Renderer, frame: number): void {
