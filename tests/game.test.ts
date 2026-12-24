@@ -125,7 +125,7 @@ test('Ready lasts 62 ticks; game over saves once and waits 15 ticks before retur
   assert.equal(game.settings.saves, 1);
 });
 
-test('Settings reads the legacy format, sorts valid numbers, and keeps the top 10', () => {
+test('Settings reads the legacy format, sorts valid numbers, and keeps the top 10', async () => {
   let saved;
   globalThis.localStorage = {
     getItem: key => {
@@ -138,14 +138,14 @@ test('Settings reads the legacy format, sorts valid numbers, and keeps the top 1
   settings.load();
   assert.deepEqual(settings.highScores, [300, 200, 100]);
   for (let i = 1; i <= 12; i++) settings.addScore(i * 1000);
-  settings.save();
+  await settings.save();
   assert.equal(saved.highScores.length, 10);
   assert.equal(saved.highScores[0], 12000);
   assert.equal(saved.highScores[9], 3000);
   delete globalThis.localStorage;
 });
 
-test('Settings tolerates broken data and blocked storage', () => {
+test('Settings tolerates broken data and blocked storage', async () => {
   for (const value of ['{', 'null', '{}', '{"highScores":[]}', '{"highScores":["bad",-1]}']) {
     globalThis.localStorage = { getItem: () => value };
     const settings = new Settings();
@@ -159,12 +159,12 @@ test('Settings tolerates broken data and blocked storage', () => {
   const settings = new Settings();
   assert.doesNotThrow(() => settings.load());
   settings.addScore(2000);
-  assert.doesNotThrow(() => settings.save());
+  await assert.doesNotReject(() => settings.save());
   assert.equal(settings.highScores[0], 2000);
   delete globalThis.localStorage;
 });
 
-test('Settings keeps unsaved scores across refreshes until a successful save', () => {
+test('Settings keeps unsaved scores across refreshes until a successful save', async () => {
   let saved = '{"highScores":[1000]}';
   globalThis.localStorage = {
     getItem: () => saved,
@@ -174,18 +174,18 @@ test('Settings keeps unsaved scores across refreshes until a successful save', (
     const settings = new Settings();
     settings.load();
     settings.addScore(2300);
-    settings.save();
+    await settings.save();
     settings.load();
     assert.deepEqual(settings.highScores, [2300, 1000]);
 
     settings.addScore(1700);
-    settings.save();
+    await settings.save();
     saved = '{"highScores":[2500,1000]}';
     settings.load();
     assert.deepEqual(settings.highScores, [2500, 2300, 1700, 1000]);
 
     globalThis.localStorage.setItem = (_key, value) => { saved = value; };
-    settings.save();
+    await settings.save();
     settings.load();
     assert.deepEqual(settings.highScores, [2500, 2300, 1700, 1000]);
     assert.deepEqual(JSON.parse(saved).highScores, settings.highScores);
@@ -194,7 +194,7 @@ test('Settings keeps unsaved scores across refreshes until a successful save', (
   }
 });
 
-test('Game over preserves a newer score saved by another tab', () => {
+test('Game over preserves a newer score saved by another tab', async () => {
   let saved = null;
   globalThis.localStorage = {
     getItem: () => saved,
@@ -202,22 +202,61 @@ test('Game over preserves a newer score saved by another tab', () => {
   };
   try {
     const finish = (settings, score) => {
+      let saving;
+      const save = settings.save.bind(settings);
+      settings.save = () => saving = save();
       const scene = new GameScene({ ...context(), settings });
       scene.state = 'playing';
       scene.world.score = score;
       scene.world.player.y = 361;
       scene.update(1);
+      return saving;
     };
     const first = new Settings();
     const second = new Settings();
     first.load();
     second.load();
-    finish(first, 2300);
-    finish(second, 1700);
+    await finish(first, 2300);
+    await finish(second, 1700);
     const reopened = new Settings();
     reopened.load();
     assert.deepEqual(reopened.highScores.slice(0, 2), [2300, 1700]);
   } finally {
+    delete globalThis.localStorage;
+  }
+});
+
+test('Concurrent saves read and write the latest ranking under the same exclusive lock', async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const requests = [];
+  const accesses = [];
+  let saved = null;
+  const locks = {
+    request(name, callback) {
+      return new Promise(resolve => requests.push({ name, run: () => resolve(callback()) }));
+    },
+  };
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { locks } });
+  globalThis.localStorage = {
+    getItem() { accesses.push('read'); return saved; },
+    setItem(_key, value) { accesses.push('write'); saved = value; },
+  };
+  try {
+    const first = new Settings();
+    const second = new Settings();
+    first.addScore(2300);
+    second.addScore(1700);
+    const saving = Promise.all([first.save(), second.save()]);
+    assert.deepEqual(accesses, []);
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].name, requests[1].name);
+    for (const request of requests) request.run();
+    await saving;
+    assert.deepEqual(accesses, ['read', 'write', 'read', 'write']);
+    assert.deepEqual(JSON.parse(saved).highScores.slice(0, 2), [2300, 1700]);
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'navigator', original);
+    else delete globalThis.navigator;
     delete globalThis.localStorage;
   }
 });

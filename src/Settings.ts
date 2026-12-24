@@ -24,10 +24,18 @@ export class Settings {
     this.highScores = topTen([...this.highScores, score]);
   }
 
-  save(): void {
+  async save(): Promise<void> {
+    const persist = () => {
+      this.load();
+      try {
+        localStorage.setItem('highScores', JSON.stringify({ highScores: this.highScores }));
+        this.pendingScores = [];
+      } catch { /* Keep pending scores for the next save. */ }
+    };
     try {
-      localStorage.setItem('highScores', JSON.stringify({ highScores: this.highScores }));
-      this.pendingScores = [];
-    } catch { /* Playing remains possible when storage is blocked. */ }
+      const locks = globalThis.navigator?.locks;
+      if (locks) await locks.request('DroidBallon:highScores', persist);
+      else persist();
+    } catch { /* Lock access may be blocked. Keep scores in memory. */ }
   }
 }
