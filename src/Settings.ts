@@ -5,17 +5,22 @@ function topTen(scores: number[]): number[] {
   return scores.sort((a, b) => b - a).slice(0, 10);
 }
 
-function readScores(key: string): number[] {
+function readRanking(key: string): { highScores: number[]; mergedKeys: string[] } {
   const value = localStorage.getItem(key);
-  if (!value) return [];
+  const empty = { highScores: [], mergedKeys: [] };
+  if (!value) return empty;
   try {
-    const scores: unknown = JSON.parse(value)?.highScores;
-    return Array.isArray(scores) ? scores.filter((n): n is number =>
-      typeof n === 'number' && Number.isFinite(n) && n >= 0) : [];
-  } catch { return []; }
+    const { highScores, mergedKeys } = JSON.parse(value);
+    if (!Array.isArray(highScores)) return empty;
+    return {
+      highScores: highScores.filter((n): n is number =>
+        typeof n === 'number' && Number.isFinite(n) && n >= 0),
+      mergedKeys: Array.isArray(mergedKeys) ? mergedKeys : [],
+    };
+  } catch { return empty; }
 }
 
-/** Preserves the original localStorage key and JSON format. */
+/** Keeps the original localStorage key and reads legacy rankings without mergedKeys. */
 export class Settings {
   private pendingScores: number[] = [];
   highScores = [...defaults];
@@ -26,9 +31,12 @@ export class Settings {
       const key = localStorage.key(i);
       if (key?.startsWith(pendingPrefix)) keys.push(key);
     }
-    const saved = readScores('highScores');
+    const { highScores, mergedKeys } = readRanking('highScores');
+    const unmerged = keys.filter(key => !mergedKeys.includes(key));
     this.highScores = topTen([
-      ...(saved.length ? saved : defaults), ...keys.flatMap(readScores), ...this.pendingScores,
+      ...(highScores.length ? highScores : defaults),
+      ...unmerged.flatMap(key => readRanking(key).highScores),
+      ...this.pendingScores,
     ]);
     return keys;
   }
@@ -48,7 +56,10 @@ export class Settings {
     const persist = () => {
       try {
         const keys = this.refresh();
-        localStorage.setItem('highScores', JSON.stringify({ highScores: this.highScores }));
+        // Commit the IDs with the ranking so interrupted cleanup cannot replay a score.
+        localStorage.setItem('highScores', JSON.stringify({
+          highScores: this.highScores, mergedKeys: keys.length ? keys : undefined,
+        }));
         this.pendingScores = [];
         for (const key of keys) localStorage.removeItem(key);
       } catch { /* Keep pending scores for the next save. */ }

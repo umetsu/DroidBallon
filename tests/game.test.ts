@@ -279,3 +279,35 @@ test('Closing a tab before its lock runs leaves a recoverable score', async t =>
   reopened.load();
   assert.deepEqual(reopened.highScores.slice(0, 3), [2300, 1700, 1000]);
 });
+
+test('Interrupted cleanup never replays a score or drops a separate tied play', async t => {
+  const requests = queuedSaves(t);
+  const remove = localStorage.removeItem;
+  localStorage.removeItem = () => { throw new Error('cleanup interrupted'); };
+  const play = async () => {
+    const settings = new Settings();
+    settings.addScore(2300);
+    const saving = settings.save();
+    requests.shift().run();
+    await saving;
+  };
+
+  await play();
+  assert.equal(localStorage.length, 2);
+  const reopened = new Settings();
+  reopened.load();
+  assert.deepEqual(reopened.highScores.slice(0, 2), [2300, 1000]);
+
+  await play();
+  assert.equal(localStorage.length, 3);
+  reopened.load();
+  assert.deepEqual(reopened.highScores.slice(0, 3), [2300, 2300, 1000]);
+
+  localStorage.removeItem = remove;
+  const retry = reopened.save();
+  requests.shift().run();
+  await retry;
+  assert.equal(localStorage.length, 1);
+  reopened.load();
+  assert.deepEqual(reopened.highScores.slice(0, 3), [2300, 2300, 1000]);
+});
